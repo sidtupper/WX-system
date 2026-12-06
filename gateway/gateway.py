@@ -25,13 +25,13 @@ import argparse
 import json
 import logging
 import os
-import smtplib
 import sys
 import time
 from dataclasses import asdict, dataclass
-from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
+
+from wx_alarms import PersistentAlarmManager, Rule
 
 try:
     import serial  # pyserial
@@ -178,139 +178,6 @@ def atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
 
 
 # -----------------------------
-# Alarming
-# -----------------------------
-
-@dataclass
-class AlarmConfig:
-    enabled: bool
-    smtp_host: str
-    smtp_port: int
-    smtp_username: str
-    smtp_password: str
-    use_tls: bool
-    from_addr: str
-    to_addrs: list[str]
-    reminder_seconds: int
-
-
-class AlarmManager:
-    def __init__(self, cfg: AlarmConfig, logger: logging.Logger) -> None:
-        self.cfg = cfg
-        self.logger = logger
-        self.active_since: dict[str, float] = {}
-        self.last_sent: dict[str, float] = {}
-
-    def update(self, alarms: list[str], packet: WeatherPacket) -> None:
-        now = time.time()
-        current = set(alarms)
-        previous = set(self.active_since)
-
-        started = current - previous
-        cleared = previous - current
-        ongoing = current & previous
-
-        for name in started:
-            self.active_since[name] = now
-            self._send_alarm(f"ALARM START: {name}", self._format_body(name, packet, state="START"))
-
-        for name in ongoing:
-            last = self.last_sent.get(name, 0.0)
-            if now - last >= self.cfg.reminder_seconds:
-                self._send_alarm(f"ALARM REMINDER: {name}", self._format_body(name, packet, state="REMINDER"))
-
-        for name in cleared:
-            self._send_alarm(f"ALARM CLEAR: {name}", self._format_body(name, packet, state="CLEAR"))
-            self.active_since.pop(name, None)
-            self.last_sent.pop(name, None)
-
-    def _format_body(self, name: str, packet: WeatherPacket, state: str) -> str:
-        return (
-            f"State: {state}\n"
-            f"Alarm: {name}\n"
-            f"Epoch: {packet.epoch}\n"
-            f"Station battery: {packet.station_battery_voltage:.2f} V\n"
-            f"Relay battery: {packet.relay_battery_voltage:.2f} V\n"
-            f"Temperature: {packet.temperature:.2f} C\n"
-            f"Humidity: {packet.humidity:.1f} %\n"
-            f"Wind speed: {packet.wind_speed:.2f}\n"
-            f"Wind gust: {packet.wind_gust:.2f}\n"
-        )
-
-    def _send_alarm(self, subject: str, body: str) -> None:
-        if not self.cfg.enabled:
-            self.logger.warning("Alarm suppressed (email disabled): %s", subject)
-            return
-
-        msg = EmailMessage()
-        msg["Subject"] = subject
-        msg["From"] = self.cfg.from_addr
-        msg["To"] = ", ".join(self.cfg.to_addrs)
-        msg.set_content(body)
-
-        try:
-            with smtplib.SMTP(self.cfg.smtp_host, self.cfg.smtp_port, timeout=20) as smtp:
-                if self.cfg.use_tls:
-                    smtp.starttls()
-                if self.cfg.smtp_username:
-                    smtp.login(self.cfg.smtp_username, self.cfg.smtp_password)
-                smtp.send_message(msg)
-
-            self.last_sent[subject.split(": ", 1)[-1]] = time.time()
-            self.logger.warning("Alarm email sent: %s", subject)
-        except Exception:
-            self.logger.exception("Failed to send alarm email: %s", subject)
-
-
-# -----------------------------
-# Anomaly detection
-# -----------------------------
-
-@dataclass
-class Thresholds:
-    low_station_battery: float = 11.8
-    low_relay_battery: float = 3.0
-    high_cabinet_temperature: float = 45.0
-    low_cabinet_temperature: float = -10.0
-    max_humidity: float = 100.0
-    max_wind_speed: float = 100.0
-    max_wind_gust: float = 120.0
-    stale_packet_seconds: float = 1800.0  # 30 min
-
-
-def detect_anomalies(packet: WeatherPacket, thresholds: Thresholds) -> list[str]:
-    alarms: list[str] = []
-    now = time.time()
-
-    if packet.station_battery_voltage < thresholds.low_station_battery:
-        alarms.append(f"station battery low ({packet.station_battery_voltage:.2f} V)")
-
-    if packet.relay_battery_voltage < thresholds.low_relay_battery:
-        alarms.append(f"relay battery low ({packet.relay_battery_voltage:.2f} V)")
-
-    if packet.cabinet_temperature > thresholds.high_cabinet_temperature:
-        alarms.append(f"cabinet temperature high ({packet.cabinet_temperature:.2f} C)")
-
-    if packet.cabinet_temperature < thresholds.low_cabinet_temperature:
-        alarms.append(f"cabinet temperature low ({packet.cabinet_temperature:.2f} C)")
-
-    if not (0.0 <= packet.humidity <= thresholds.max_humidity):
-        alarms.append(f"humidity out of range ({packet.humidity:.1f} %)")
-
-    if not (0.0 <= packet.wind_speed <= thresholds.max_wind_speed):
-        alarms.append(f"wind speed out of range ({packet.wind_speed:.2f})")
-
-    if not (0.0 <= packet.wind_gust <= thresholds.max_wind_gust):
-        alarms.append(f"wind gust out of range ({packet.wind_gust:.2f})")
-
-    age = now - packet.epoch
-    if age > thresholds.stale_packet_seconds:
-        alarms.append(f"packet stale ({age:.0f} s old)")
-
-    return alarms
-
-
-# -----------------------------
 # Logging
 # -----------------------------
 
@@ -363,33 +230,63 @@ def main() -> int:
     parser.add_argument("--smtp-host", default="")
     parser.add_argument("--smtp-port", type=int, default=587)
     parser.add_argument("--smtp-username", default="")
-    parser.add_argument("--smtp-password", default="")
+    parser.add_argument("--smtp-password", default=None, help="Deprecated: prefer WX_SMTP_PASSWORD environment variable")
     parser.add_argument("--smtp-no-tls", action="store_true")
     parser.add_argument("--from-addr", default="")
     parser.add_argument("--to-addr", action="append", default=[], help="Alarm recipient; may be given multiple times")
-    parser.add_argument("--alarm-reminder-seconds", type=int, default=6 * 3600)
+    parser.add_argument("--alarm-reminder-seconds", type=int, default=6 * 3600, help="Deprecated; no reminder emails are sent")
     parser.add_argument("--low-station-battery", type=float, default=11.8)
     parser.add_argument("--low-relay-battery", type=float, default=3.0)
+    parser.add_argument("--recover-station-battery", type=float, default=12.2)
+    parser.add_argument("--recover-relay-battery", type=float, default=3.2)
+    parser.add_argument("--high-cabinet-temperature", type=float, default=45.0)
+    parser.add_argument("--recover-high-cabinet", type=float, default=40.0)
+    parser.add_argument("--low-cabinet-temperature", type=float, default=-10.0)
+    parser.add_argument("--recover-low-cabinet", type=float, default=-5.0)
+    parser.add_argument("--alarm-db", default="/home/pi/wx-alarm-data/alarms.sqlite3")
+    parser.add_argument("--alarm-trigger-count", type=int, default=3)
+    parser.add_argument("--alarm-clear-count", type=int, default=3)
+    parser.add_argument("--alarm-email-recovery", action="store_true")
+    parser.add_argument("--alarm-retry-seconds", type=int, default=300)
+    parser.add_argument("--missing-packet-seconds", type=float, default=1800.0)
     args = parser.parse_args()
 
     logger = configure_logging(args.log_level, args.log_file)
-    thresholds = Thresholds(
-        low_station_battery=args.low_station_battery,
-        low_relay_battery=args.low_relay_battery,
+    rules = (
+        Rule("station_battery_low", "station_battery_voltage", "low",
+             args.low_station_battery, args.recover_station_battery, "V"),
+        Rule("midpoint_battery_low", "relay_battery_voltage", "low",
+             args.low_relay_battery, args.recover_relay_battery, "V"),
+        Rule("cabinet_high", "cabinet_temperature", "high",
+             args.high_cabinet_temperature, args.recover_high_cabinet, "C"),
+        Rule("cabinet_low", "cabinet_temperature", "low",
+             args.low_cabinet_temperature, args.recover_low_cabinet, "C"),
+        Rule("midpoint_battery_invalid", "relay_battery_voltage", "invalid",
+             2.0, 3.7, "V"),
     )
-
-    alarm_cfg = AlarmConfig(
-        enabled=args.email_enable,
-        smtp_host=args.smtp_host,
+    if not (args.low_station_battery < args.recover_station_battery
+            and args.low_relay_battery < args.recover_relay_battery
+            and args.recover_high_cabinet < args.high_cabinet_temperature
+            and args.low_cabinet_temperature < args.recover_low_cabinet):
+        parser.error("Alarm recovery thresholds must provide hysteresis")
+    alarms = PersistentAlarmManager(
+        args.alarm_db, logger, rules=rules,
+        trigger_count=args.alarm_trigger_count,
+        clear_count=args.alarm_clear_count,
+        email_enabled=args.email_enable,
+        recovery_email=args.alarm_email_recovery,
+        smtp_host=args.smtp_host or os.environ.get("WX_SMTP_HOST", ""),
         smtp_port=args.smtp_port,
-        smtp_username=args.smtp_username,
-        smtp_password=args.smtp_password,
-        use_tls=not args.smtp_no_tls,
-        from_addr=args.from_addr,
-        to_addrs=args.to_addr,
-        reminder_seconds=args.alarm_reminder_seconds,
+        smtp_username=args.smtp_username or os.environ.get("WX_SMTP_USERNAME", ""),
+        smtp_password=args.smtp_password if args.smtp_password is not None
+                      else os.environ.get("WX_SMTP_PASSWORD", ""),
+        smtp_tls=not args.smtp_no_tls,
+        from_addr=args.from_addr or os.environ.get("WX_SMTP_FROM", ""),
+        to_addrs=args.to_addr or [v.strip() for v in
+                  os.environ.get("WX_SMTP_TO", "").split(",") if v.strip()],
+        retry_seconds=args.alarm_retry_seconds,
+        missing_seconds=args.missing_packet_seconds,
     )
-    alarms = AlarmManager(alarm_cfg, logger)
 
     latest_json = Path(args.latest_json)
 
@@ -410,10 +307,12 @@ def main() -> int:
                 raw = ser.readline()
             except SerialException:
                 logger.exception("Serial read failure")
+                alarms.tick()
                 time.sleep(2)
                 continue
 
             if not raw:
+                alarms.tick()
                 continue
 
             try:
@@ -421,6 +320,7 @@ def main() -> int:
             except UnicodeDecodeError:
                 bad_count += 1
                 logger.warning("Discarding non-ASCII line: %r", raw)
+                alarms.tick()
                 continue
 
             try:
@@ -428,6 +328,7 @@ def main() -> int:
             except ValueError as exc:
                 bad_count += 1
                 logger.warning("Discarding bad packet: %s ; raw=%r", exc, line.rstrip("\r\n"))
+                alarms.tick()
                 continue
 
             good_count += 1
@@ -439,9 +340,7 @@ def main() -> int:
             packet_dict["bad_packets"] = bad_count
 
             atomic_write_json(latest_json, packet_dict)
-
-            current_alarms = detect_anomalies(packet, thresholds)
-            alarms.update(current_alarms, packet)
+            alarms.on_packet(packet, received_at=packet_dict["received_at"])
 
             logger.info(
                 "OK epoch=%d wind=%.2f gust=%.2f temp=%.2fC hum=%.1f%% press=%.2f "
@@ -457,13 +356,14 @@ def main() -> int:
                 packet.uv,
                 packet.al,
                 packet.relay_battery_voltage,
-                len(current_alarms),
+                len(alarms.conn.execute("SELECT name FROM alarm_state WHERE phase='ACTIVE'").fetchall()),
             )
     except KeyboardInterrupt:
         logger.info("Stopping on keyboard interrupt")
         return 0
     finally:
         ser.close()
+        alarms.close()
 
 
 if __name__ == "__main__":
